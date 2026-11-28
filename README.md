@@ -245,3 +245,9 @@ No instales nunca esta versión como bloqueo real.
 ## Autor
 
 **Rafael Salas**
+
+---
+
+## Licencia
+
+Distribuido bajo la licencia MIT. Consulta el archivo [LICENSE](LICENSE).
