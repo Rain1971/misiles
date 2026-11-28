@@ -1,5 +1,6 @@
 //! Protector de pantalla «misiles»: una ventana superpuesta por pantalla que dibuja su trozo
 //! de un mundo compartido. Se cierra al pulsar una tecla, hacer clic o mover el ratón.
+//! Con la variable MISILES_PRUEBA se abre en su lugar una ventana normal para verificar.
 mod bloqueo;
 mod decorado;
 mod mundo;
@@ -9,7 +10,7 @@ use gtk::prelude::*;
 use gtk::subclass::prelude::*;
 use gtk::{gdk, glib, graphene, gsk, pango};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
-use mundo::{Clase, Mundo, C, FILAS};
+use mundo::{Capa, Clase, ClaseMisil, Hongo, Mundo, Tipo, C, FILAS};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -38,7 +39,7 @@ pub struct Escena {
     pub mundo: Mundo,
     pub texturas: Vec<(u64, Option<gdk::Texture>)>,
     pub decor: Vec<Option<gdk::Texture>>,
-    pub sprites: Vec<Option<(gdk::Texture, gdk::Texture)>>,
+    pub sprites: Vec<decorado::Sprites>,
     pub inicio: Instant,
     pub bloqueo: Option<bloqueo::Panel>,
 }
@@ -104,7 +105,7 @@ fn dibujar(w: &Vista, esc: &mut Escena, mi: usize, s: &gtk::Snapshot) {
         esc.decor[mi] = Some(decorado::fondo(&esc.mundo, mi, escala));
     }
     if esc.sprites.is_empty() {
-        esc.sprites = esc.mundo.bases.iter().map(|b| Some((decorado::misil(b.color, 2), decorado::interceptor(b.color, 2)))).collect();
+        esc.sprites = esc.mundo.bases.iter().map(|b| decorado::sprites(b.color, 2)).collect();
     }
     let m = &esc.mundo;
     let (mx, my, mw, mh) = m.mons[mi];
@@ -116,9 +117,14 @@ fn dibujar(w: &Vista, esc: &mut Escena, mi: usize, s: &gtk::Snapshot) {
     s.save();
     // Decorado precalculado (cielo, Vía Láctea, luna, montañas), con un poco de temblor
     if let Some(d) = &esc.decor[mi] {
-        s.append_texture(d, &rect(ox * 0.3 - 4.0, oy * 0.3 - 4.0, mw + 8.0, mh + 8.0));
+        s.append_texture(d, &rect((ox * 0.3).clamp(-4.0, 4.0) - 4.0, (oy * 0.3).clamp(-4.0, 4.0) - 4.0, mw + 8.0, mh + 8.0));
     }
-    s.translate(&pt(-mx + ox, -my + oy));
+    // Mientras tiembla la imagen se acerca un poco, lo justo para que la sacudida no
+    // descubra los bordes del terreno
+    let z = 1.0 + 2.2 * tem / mw.min(mh);
+    s.translate(&pt(mw / 2.0 + ox, mh / 2.0 + oy));
+    s.scale(z as f32, z as f32);
+    s.translate(&pt(-mx - mw / 2.0, -my - mh / 2.0));
     let vis = |x: f64, y: f64, r: f64| x + r >= mx - 40.0 && x - r <= mx + mw + 40.0 && y + r >= my - 40.0 && y - r <= my + mh + 40.0;
 
     // Las estrellas más brillantes parpadean
@@ -140,6 +146,25 @@ fn dibujar(w: &Vista, esc: &mut Escena, mi: usize, s: &gtk::Snapshot) {
             mancha(s, p.x, p.y, r, p.col, p.a * (1.0 - k) * (k * 8.0).min(1.0));
         }
     }
+    // Haces láser: línea brillante con resplandor, de la lente al blanco. Van por detrás de
+    // las bases: la torreta dispara por detrás de las estructuras vecinas, no a través de ellas
+    for h in &m.haces {
+        let col = m.bases[h.de].color;
+        let claro = (col.0 * 0.4 + 0.6, col.1 * 0.4 + 0.6, col.2 * 0.4 + 0.6);
+        let (dx, dy) = (h.b.0 - h.a.0, h.b.1 - h.a.1);
+        let largo = dx.hypot(dy);
+        if largo < 1.0 {
+            continue;
+        }
+        let pulso = 0.85 + 0.15 * (t * 70.0).sin();
+        s.save();
+        s.translate(&pt(h.a.0, h.a.1));
+        s.rotate(dy.atan2(dx).to_degrees() as f32);
+        s.append_linear_gradient(&rect(0.0, -11.0, largo, 22.0), &pt(0.0, -11.0), &pt(0.0, 11.0), &[stop(0.0, col, 0.0), stop(0.5, col, 0.55 * pulso), stop(1.0, col, 0.0)]);
+        s.append_linear_gradient(&rect(0.0, -3.5, largo, 7.0), &pt(0.0, -3.5), &pt(0.0, 3.5), &[stop(0.0, claro, 0.0), stop(0.5, claro, 0.95), stop(1.0, claro, 0.0)]);
+        s.append_color(&rgba((1.0, 1.0, 1.0), 0.95), &rect(0.0, -0.8, largo, 1.6));
+        s.restore();
+    }
     // Bases
     for (i, b) in m.bases.iter().enumerate() {
         let w_px = b.cols as f64 * C;
@@ -158,7 +183,11 @@ fn dibujar(w: &Vista, esc: &mut Escena, mi: usize, s: &gtk::Snapshot) {
             if (t * 1.6 + e.centro.0 * 0.01).sin() > 0.3 {
                 mancha(s, e.boca.0, e.boca.1, 16.0, (1.0, 0.3, 0.4), 0.55);
             }
-            if e.tipo == mundo::Tipo::Radar {
+            if e.tipo == Tipo::Laser && e.calor > 0.02 {
+                // la lente se pone al rojo según se calienta
+                mancha(s, e.boca.0, e.boca.1, 9.0 + 16.0 * e.calor, (1.0, 0.42, 0.18), e.calor * 0.75);
+            }
+            if e.tipo == Tipo::Radar {
                 // haz giratorio del radar
                 let a = t * 1.8 * b.dir;
                 let (rx, ry) = (e.centro.0, e.boca.1 + 30.0);
@@ -198,9 +227,10 @@ fn dibujar(w: &Vista, esc: &mut Escena, mi: usize, s: &gtk::Snapshot) {
     // Misiles
     for mi_ in &m.misiles {
         let p = mi_.pos(mi_.t);
-        if !vis(p.0, p.1, 40.0) {
+        if !vis(p.0, p.1, 70.0) {
             continue;
         }
+        let Some(sp) = esc.sprites.get(mi_.de) else { continue };
         let v = mi_.vel(mi_.t);
         let ang = v.1.atan2(v.0).to_degrees();
         let col = m.bases[mi_.de].color;
@@ -208,14 +238,37 @@ fn dibujar(w: &Vista, esc: &mut Escena, mi: usize, s: &gtk::Snapshot) {
         s.save();
         s.translate(&pt(p.0, p.1));
         s.rotate(ang as f32);
-        let llama = 30.0 * fl;
-        s.append_radial_gradient(&rect(-20.0 - llama, -8.0, llama + 4.0, 16.0), &pt(-20.0, 0.0), llama as f32, 5.0, 0.0, 1.0, &[stop(0.0, (1.0, 0.95, 0.75), 0.95), stop(0.3, (1.0, 0.6, 0.2), 0.7), stop(1.0, (0.9, 0.25, 0.1), 0.0)]);
-        mancha(s, -20.0, 0.0, 22.0 * fl, (1.0, 0.55, 0.2), 0.35);
-        if let Some(Some((tex, _))) = esc.sprites.get(mi_.de) {
-            s.append_texture(tex, &rect(-20.0, -6.0, 40.0, 12.0));
+        match mi_.clase {
+            ClaseMisil::Normal => {
+                let llama = 30.0 * fl;
+                s.append_radial_gradient(&rect(-20.0 - llama, -8.0, llama + 4.0, 16.0), &pt(-20.0, 0.0), llama as f32, 5.0, 0.0, 1.0, &[stop(0.0, (1.0, 0.95, 0.75), 0.95), stop(0.3, (1.0, 0.6, 0.2), 0.7), stop(1.0, (0.9, 0.25, 0.1), 0.0)]);
+                mancha(s, -20.0, 0.0, 22.0 * fl, (1.0, 0.55, 0.2), 0.35);
+                s.append_texture(&sp.misil, &rect(-20.0, -6.0, 40.0, 12.0));
+            }
+            ClaseMisil::Nuclear => {
+                // Más grande y con una llama mucho más larga
+                let llama = 58.0 * fl;
+                s.append_radial_gradient(&rect(-30.0 - llama, -13.0, llama + 6.0, 26.0), &pt(-30.0, 0.0), llama as f32, 9.0, 0.0, 1.0, &[stop(0.0, (1.0, 0.97, 0.80), 0.98), stop(0.3, (1.0, 0.65, 0.2), 0.8), stop(1.0, (0.9, 0.25, 0.1), 0.0)]);
+                mancha(s, -30.0, 0.0, 38.0 * fl, (1.0, 0.55, 0.2), 0.45);
+                s.append_texture(&sp.nuclear, &rect(-30.0, -9.0, 60.0, 18.0));
+            }
+            ClaseMisil::Cabeza => {
+                // Sin motor: solo la estela incandescente de la reentrada
+                s.append_radial_gradient(&rect(-57.0, -5.0, 52.0, 10.0), &pt(-7.0, 0.0), 50.0, 4.0, 0.0, 1.0, &[stop(0.0, (1.0, 0.92, 0.75), 0.85), stop(0.3, (1.0, 0.55, 0.25), 0.5), stop(1.0, (0.9, 0.2, 0.2), 0.0)]);
+                s.append_texture(&sp.cabeza, &rect(-9.0, -4.0, 18.0, 8.0));
+                mancha(s, 8.0, 0.0, 10.0 * fl, (1.0, 0.75, 0.45), 0.7);
+            }
         }
         s.restore();
-        mancha(s, p.0, p.1, 30.0, col, 0.18);
+        match mi_.clase {
+            ClaseMisil::Normal => mancha(s, p.0, p.1, 30.0, col, 0.18),
+            ClaseMisil::Nuclear => {
+                // Halo ámbar que late, para que se le vea venir
+                mancha(s, p.0, p.1, 62.0, AMBAR, 0.14 + 0.10 * (t * 9.0).sin());
+                mancha(s, p.0, p.1, 40.0, col, 0.22);
+            }
+            ClaseMisil::Cabeza => mancha(s, p.0, p.1, 22.0, AMBAR, 0.22),
+        }
     }
     // Interceptores
     for it in &m.inters {
@@ -229,12 +282,38 @@ fn dibujar(w: &Vista, esc: &mut Escena, mi: usize, s: &gtk::Snapshot) {
         s.save();
         s.translate(&pt(p.0, p.1));
         s.rotate(ang as f32);
-        s.append_radial_gradient(&rect(-36.0, -5.0, 24.0, 10.0), &pt(-13.0, 0.0), 20.0, 3.5, 0.0, 1.0, &[stop(0.0, (1.0, 1.0, 1.0), 0.95), stop(0.35, col, 0.7), stop(1.0, col, 0.0)]);
-        mancha(s, -13.0, 0.0, 14.0, col, 0.45);
-        if let Some(Some((_, tex))) = esc.sprites.get(it.de) {
-            s.append_texture(tex, &rect(-13.0, -3.0, 26.0, 6.0));
+        match it.capa {
+            Capa::Corto => {
+                s.append_radial_gradient(&rect(-36.0, -5.0, 24.0, 10.0), &pt(-13.0, 0.0), 20.0, 3.5, 0.0, 1.0, &[stop(0.0, (1.0, 1.0, 1.0), 0.95), stop(0.35, col, 0.7), stop(1.0, col, 0.0)]);
+                mancha(s, -13.0, 0.0, 14.0, col, 0.45);
+                if let Some(sp) = esc.sprites.get(it.de) {
+                    s.append_texture(&sp.corto, &rect(-13.0, -3.0, 26.0, 6.0));
+                }
+            }
+            Capa::Largo => {
+                s.append_radial_gradient(&rect(-62.0, -8.0, 44.0, 16.0), &pt(-20.0, 0.0), 40.0, 6.0, 0.0, 1.0, &[stop(0.0, (1.0, 1.0, 1.0), 0.98), stop(0.3, col, 0.8), stop(1.0, col, 0.0)]);
+                mancha(s, -20.0, 0.0, 24.0, col, 0.5);
+                if let Some(sp) = esc.sprites.get(it.de) {
+                    s.append_texture(&sp.largo, &rect(-20.0, -5.0, 40.0, 10.0));
+                }
+            }
         }
         s.restore();
+    }
+    // Haces láser: resplandor en la lente y en el punto que queman
+    for h in &m.haces {
+        let col = m.bases[h.de].color;
+        let claro = (col.0 * 0.4 + 0.6, col.1 * 0.4 + 0.6, col.2 * 0.4 + 0.6);
+        let pulso = 0.85 + 0.15 * (t * 70.0).sin();
+        mancha(s, h.a.0, h.a.1, 16.0, claro, 0.85);
+        mancha(s, h.b.0, h.b.1, 30.0 * pulso, col, 0.6);
+        mancha(s, h.b.0, h.b.1, 12.0, (1.0, 1.0, 1.0), 0.95);
+    }
+    // Hongos nucleares
+    for h in &m.hongos {
+        if vis(h.x, h.y - h.r * 2.0, h.r * 9.0) {
+            hongo(s, h);
+        }
     }
     // Explosiones
     for e in &m.expls {
@@ -252,11 +331,11 @@ fn dibujar(w: &Vista, esc: &mut Escena, mi: usize, s: &gtk::Snapshot) {
     }
     // Textos flotantes
     for tx in &m.textos {
-        if !vis(tx.x, tx.y, 80.0) {
+        if !vis(tx.x, tx.y, 160.0) {
             continue;
         }
-        let a = (1.0 - tx.t / 1.8).min(tx.t * 6.0).min(1.0);
-        texto(w, s, &tx.s, "Ubuntu Sans Bold 11", tx.x, tx.y, 0.5, tx.col, a);
+        let a = ((tx.dur - tx.t) / 1.8).min(tx.t * 6.0).min(1.0);
+        texto(w, s, &tx.s, &format!("Ubuntu Sans Bold {}", tx.tam), tx.x, tx.y, 0.5, tx.col, a);
     }
     s.restore();
     s.pop();
@@ -291,11 +370,37 @@ fn dibujar(w: &Vista, esc: &mut Escena, mi: usize, s: &gtk::Snapshot) {
         let xv = if al > 0.5 { x0 + ancho - wv } else { x0 };
         s.append_color(&rgba(b.color, 0.9), &rect(xv, y0, wv, 6.0));
         s.pop();
-        let silos = b.silos_vivos();
-        let defensa = b.estructuras.iter().filter(|e| e.tipo == mundo::Tipo::Bateria && e.viva()).count();
-        let radar = b.estructuras.iter().any(|e| e.tipo == mundo::Tipo::Radar && e.viva());
-        let info = format!("{} silos · {} baterías · radar {}", silos, defensa, if radar { "activo" } else { "caído" });
-        texto(w, s, &info, "Ubuntu Sans 10", bx, y0 + 14.0, al, (1.0, 1.0, 1.0), 0.55);
+        let info = format!("{} silos · radar {}", b.silos_vivos(), if b.radar() { "activo" } else { "caído" });
+        let (_, hi) = texto(w, s, &info, "Ubuntu Sans 10", bx, y0 + 14.0, al, (1.0, 1.0, 1.0), 0.55);
+        // Las tres capas de la defensa: unidades en pie y una barra que se llena cuando la capa
+        // está lista (recargada o, en el láser, fría). Todo cabe en el ancho de la barra de arriba.
+        let yc = y0 + 14.0 + hi + 7.0;
+        let hueco = 9.0;
+        let wc = (ancho - 2.0 * hueco) / 3.0;
+        for (i, (nombre, tipo)) in [("LARGO", Tipo::Lanzador), ("CORTO", Tipo::Bateria), ("LÁSER", Tipo::Laser)].into_iter().enumerate() {
+            let (n, listo, bloqueado) = b.capa(tipo);
+            let xc = x0 + i as f64 * (wc + hueco);
+            let etiqueta = match n {
+                0 => format!("{nombre} —"),
+                1 => nombre.to_string(),
+                _ => format!("{nombre} ×{n}"),
+            };
+            let (_, he) = texto(w, s, &etiqueta, "Ubuntu Sans Bold 8", xc, yc, 0.0, (1.0, 1.0, 1.0), if n > 0 { 0.70 } else { 0.30 });
+            let yb = yc + he + 3.0;
+            s.push_rounded_clip(&gsk::RoundedRect::from_rect(rect(xc, yb, wc, 4.0), 2.0));
+            s.append_color(&rgba((1.0, 1.0, 1.0), 0.12), &rect(xc, yb, wc, 4.0));
+            if n > 0 {
+                let (col, a) = if bloqueado {
+                    ((1.0, 0.36, 0.30), 0.65 + 0.30 * (t * 9.0).sin())
+                } else if listo > 0.999 {
+                    (b.color, 0.90)
+                } else {
+                    (b.color, 0.50)
+                };
+                s.append_color(&rgba(col, a), &rect(xc, yb, wc * listo, 4.0));
+            }
+            s.pop();
+        }
     }
     if mi == m.centro {
         let a = &m.bases[0];
@@ -306,6 +411,9 @@ fn dibujar(w: &Vista, esc: &mut Escena, mi: usize, s: &gtk::Snapshot) {
         if total > 0 {
             let pct = m.stats[0] as f64 * 100.0 / total as f64;
             texto(w, s, &format!("Interceptados {} de {} ({:.0} %)", m.stats[0], total, pct), "Ubuntu Sans 10", cx, 64.0, 0.5, (1.0, 1.0, 1.0), 0.45);
+        }
+        if m.alerta_nuclear() && m.fin.is_none() {
+            texto(w, s, "ALERTA NUCLEAR", "Ubuntu Sans Bold 12", cx, 86.0, 0.5, AMBAR, 0.60 + 0.40 * (t * 8.0).sin());
         }
         if let Some((tf, g)) = m.fin.filter(|_| esc.bloqueo.as_ref().map(|p| p.visible() < 0.01).unwrap_or(true)) {
             let a = (tf * 2.0).min(1.0) * (8.0 - tf).clamp(0.0, 1.0);
@@ -321,13 +429,212 @@ fn dibujar(w: &Vista, esc: &mut Escena, mi: usize, s: &gtk::Snapshot) {
     }
 }
 
+/// Bola de humo o de fuego más densa que una mancha: opaca en el centro y de borde suave
+fn bola(s: &gtk::Snapshot, x: f64, y: f64, r: f64, c: (f64, f64, f64), a: f64) {
+    if r < 0.5 || a <= 0.005 {
+        return;
+    }
+    s.append_radial_gradient(&rect(x - r, y - r, 2.0 * r, 2.0 * r), &pt(x, y), r as f32, r as f32, 0.0, 1.0, &[stop(0.0, c, a), stop(0.62, c, a * 0.92), stop(0.86, c, a * 0.45), stop(1.0, c, 0.0)]);
+}
+
+/// Bola de fuego y hongo de una explosión nuclear: columna de humo que sube desde el cráter y
+/// sombrero que se ensancha, incandescentes al principio y cada vez más oscuros.
+fn hongo(s: &gtk::Snapshot, h: &Hongo) {
+    let (x, y, t) = (h.x, h.y, h.t);
+    let r = h.r * 1.2;
+    let sube = 1.0 - (-t / 1.4).exp();
+    let calor = (-t / 3.2).exp();
+    let fin = ((h.dur - t) / 3.5).clamp(0.0, 1.0);
+    // El humo empieza encendido y acaba pardo y oscuro
+    let humo = (0.30 + 0.42 * calor, 0.22 + 0.16 * calor, 0.25 - 0.05 * calor);
+    let sombra = (humo.0 * 0.62, humo.1 * 0.62, humo.2 * 0.70);
+    let brasa = (1.0, 0.40 + 0.40 * calor, 0.10 + 0.50 * calor * calor);
+    let pie = y - r * 0.15;
+    // Destello inicial
+    if t < 0.9 {
+        let k = 1.0 - t / 0.9;
+        mancha(s, x, y - r * 0.6, r * (4.0 + 7.0 * t), (1.0, 0.97, 0.90), k * 0.95);
+    }
+    // Onda expansiva a ras de suelo
+    if t < 1.6 {
+        let k = t / 1.6;
+        let ro = r * 8.0 * k + 4.0;
+        s.append_radial_gradient(&rect(x - ro, y - ro, 2.0 * ro, 2.0 * ro), &pt(x, y), ro as f32, ro as f32, 0.0, 1.0, &[stop(0.0, (1.0, 0.95, 0.9), 0.0), stop(0.88, (1.0, 0.95, 0.9), 0.0), stop(0.95, (1.0, 0.95, 0.9), (1.0 - k) * 0.45), stop(1.0, (1.0, 0.95, 0.9), 0.0)]);
+    }
+    // Resplandor que lo ilumina todo alrededor
+    mancha(s, x, y - r * 1.5, r * (4.0 + 2.0 * sube), (1.0, 0.5, 0.2), 0.34 * calor * fin);
+    // Faldón de polvo a ras de suelo
+    for lado in [-1.0, 1.0] {
+        for i in 1..=3 {
+            let d = r * (0.35 + 0.70 * i as f64 * sube);
+            bola(s, x + lado * d, pie + r * 0.05, r * (0.72 - 0.12 * i as f64), sombra, 0.80 * fin);
+        }
+    }
+    // Columna, más estrecha por el medio
+    let yt = y - r * (0.9 + 3.0 * sube);
+    let n = 9;
+    for i in 0..n {
+        let k = i as f64 / (n - 1) as f64;
+        let yy = pie + (yt - pie) * k;
+        let rr = r * (0.52 - 0.20 * (k * std::f64::consts::PI).sin());
+        let dx = (t * 0.9 + k * 5.0).sin() * r * 0.05;
+        bola(s, x + dx, yy, rr, sombra, 0.92 * fin);
+        mancha(s, x + dx, yy, rr * 0.75, brasa, 0.80 * calor * fin);
+    }
+    // Sombrero: bolas de humo que se abren hacia los lados, con el rodete oscuro debajo
+    let rc = r * (0.75 + 0.80 * sube);
+    for (dx, dy, k) in [(-0.95, 0.34, 0.46), (0.95, 0.34, 0.46), (-0.50, 0.40, 0.42), (0.50, 0.40, 0.42)] {
+        bola(s, x + dx * rc, yt + dy * rc, rc * k, sombra, 0.95 * fin);
+    }
+    for (dx, dy, k) in [(-0.82, 0.08, 0.62), (0.82, 0.08, 0.62), (-0.42, -0.10, 0.80), (0.42, -0.10, 0.80), (0.0, -0.22, 0.92)] {
+        bola(s, x + dx * rc, yt + dy * rc, rc * k, humo, 0.96 * fin);
+    }
+    // Bola de fuego dentro del sombrero
+    mancha(s, x, yt, rc * 1.15, brasa, 0.95 * calor * fin);
+    mancha(s, x, yt - rc * 0.05, rc * 0.60, (1.0, 0.96, 0.82), (calor * calor * 1.3).min(1.0) * fin);
+    // Cuando se enfría queda iluminado desde abajo por los incendios
+    mancha(s, x, yt + rc * 0.40, rc * 0.8, (0.95, 0.38, 0.16), 0.30 * fin * (1.0 - calor));
+}
+
+const AMBAR: (f64, f64, f64) = (1.0, 0.82, 0.30);
+
+/// Modo de prueba (variable MISILES_PRUEBA): pares separados por «;».
+///   ventana=ANCHOxALTO  tamaño de la ventana, que muestra el mundo completo
+///   mons=N              monitores simulados, lado a lado dentro de la ventana
+///   t=SEGUNDOS          tiempo que se simula antes de mostrar nada
+///   semilla=N           semilla fija
+///   nuclear             el siguiente lanzamiento de cada base es nuclear
+///   pausa               la simulación se queda congelada tras avanzar «t»
+/// Ancho mínimo de cada monitor simulado en el modo de prueba
+const ANCHO_MIN_PRUEBA: f64 = 160.0;
+
+#[derive(Debug, PartialEq)]
+struct Prueba {
+    ancho: f64,
+    alto: f64,
+    mons: usize,
+    t: f64,
+    semilla: Option<u64>,
+    nuclear: bool,
+    pausa: bool,
+}
+
+impl Prueba {
+    fn leer(txt: &str) -> Prueba {
+        let mut p = Prueba { ancho: 1600.0, alto: 600.0, mons: 3, t: 0.0, semilla: None, nuclear: false, pausa: false };
+        for par in txt.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let (clave, valor) = par.split_once('=').map(|(c, v)| (c.trim(), v.trim())).unwrap_or((par, ""));
+            match clave {
+                "ventana" => {
+                    if let Some((a, b)) = valor.split_once(['x', 'X']) {
+                        if let (Ok(a), Ok(b)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+                            if a.is_finite() && b.is_finite() {
+                                p.ancho = a.clamp(320.0, 16000.0);
+                                p.alto = b.clamp(240.0, 4320.0);
+                            }
+                        }
+                    }
+                }
+                "mons" => p.mons = valor.parse().unwrap_or(p.mons).clamp(1, 8),
+                "t" => p.t = valor.parse::<f64>().ok().filter(|t| t.is_finite()).unwrap_or(0.0).clamp(0.0, 7200.0),
+                "semilla" => p.semilla = valor.parse().ok(),
+                "nuclear" => p.nuclear = true,
+                "pausa" => p.pausa = true,
+                _ => eprintln!("misiles: opción de prueba desconocida: «{par}»"),
+            }
+        }
+        // Cada monitor simulado necesita un ancho mínimo para que quepa una base
+        p.mons = p.mons.min((p.ancho / ANCHO_MIN_PRUEBA) as usize).max(1);
+        p
+    }
+
+    /// Monitores simulados, lado a lado
+    fn monitores(&self) -> Vec<(f64, f64, f64, f64)> {
+        let w = (self.ancho / self.mons as f64).floor();
+        (0..self.mons).map(|i| (i as f64 * w, 0.0, w, self.alto)).collect()
+    }
+}
+
+fn semilla_del_reloj() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7)
+}
+
+/// Ventana normal (ni capa, ni exclusiva, ni bloqueo) con todas las pantallas simuladas
+/// una al lado de otra. No se cierra con el ratón ni con el teclado.
+fn montar_prueba(app: &gtk::Application, pr: &Prueba, vistas: &Rc<RefCell<Vec<Vista>>>) -> Rc<RefCell<Escena>> {
+    let rects = pr.monitores();
+    let mut mundo = Mundo::new(rects.clone(), pr.semilla.unwrap_or_else(semilla_del_reloj));
+    if pr.nuclear {
+        mundo.forzar_nuclear();
+    }
+    for _ in 0..(pr.t * 60.0).round() as usize {
+        mundo.paso(1.0 / 60.0);
+    }
+    let escena = Rc::new(RefCell::new(Escena { mundo, texturas: vec![], decor: vec![], sprites: vec![], inicio: Instant::now(), bloqueo: None }));
+    let win = gtk::ApplicationWindow::new(app);
+    win.set_title(Some("Misiles (prueba)"));
+    win.set_decorated(false);
+    win.set_default_size(pr.ancho as i32, pr.alto as i32);
+    let caja = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    for (i, r) in rects.iter().enumerate() {
+        let v: Vista = glib::Object::new();
+        v.set_size_request(r.2 as i32, r.3 as i32);
+        v.set_overflow(gtk::Overflow::Hidden);
+        v.imp().mon.set(i);
+        let _ = v.imp().escena.set(escena.clone());
+        caja.append(&v);
+        vistas.borrow_mut().push(v);
+    }
+    win.set_child(Some(&caja));
+    win.present();
+    escena
+}
+
+/// Bucle: simular y redibujar todas las pantallas
+fn bucle(escena: Rc<RefCell<Escena>>, vistas: Rc<RefCell<Vec<Vista>>>, pausa: bool) {
+    let mut ultimo = Instant::now();
+    glib::timeout_add_local(Duration::from_millis(16), move || {
+        let ahora = Instant::now();
+        let dt = (ahora - ultimo).as_secs_f64().min(0.05);
+        ultimo = ahora;
+        if !pausa {
+            escena.borrow_mut().mundo.paso(dt);
+        }
+        for v in vistas.borrow().iter() {
+            v.queue_draw();
+        }
+        glib::ControlFlow::Continue
+    });
+}
+
+/// Modo de funcionamiento según cómo se ha llamado al programa y la variable MISILES_PRUEBA:
+/// (bloqueo, modo de prueba). El bloqueo manda: si se pide bloquear, la variable se ignora,
+/// para que nunca pueda dejar la sesión abierta. Vacía cuenta como no definida.
+fn modo(args: &[String], variable: Option<&str>) -> (bool, Option<Prueba>) {
+    let bloqueo = args.first().is_some_and(|exe| exe.ends_with("misiles-bloqueo")) || args.iter().any(|a| a == "--bloquear");
+    let prueba = if bloqueo { None } else { variable.filter(|v| !v.trim().is_empty()).map(Prueba::leer) };
+    (bloqueo, prueba)
+}
+
 fn main() -> glib::ExitCode {
-    let exe = std::env::args().next().unwrap_or_default();
-    let modo_bloqueo = exe.ends_with("misiles-bloqueo") || std::env::args().any(|a| a == "--bloquear");
-    let id = if modo_bloqueo { "es.rsalas.misiles.bloqueo" } else { "es.rsalas.misiles" };
+    let args: Vec<String> = std::env::args().collect();
+    let (modo_bloqueo, prueba) = modo(&args, std::env::var("MISILES_PRUEBA").ok().as_deref());
+    let id = if prueba.is_some() {
+        "es.rsalas.misiles.prueba"
+    } else if modo_bloqueo {
+        "es.rsalas.misiles.bloqueo"
+    } else {
+        "es.rsalas.misiles"
+    };
     let app = gtk::Application::builder().application_id(id).build();
     app.connect_activate(move |app| {
         if !app.windows().is_empty() {
+            return;
+        }
+        if let Some(pr) = &prueba {
+            let vistas: Rc<RefCell<Vec<Vista>>> = Rc::new(RefCell::new(vec![]));
+            let escena = montar_prueba(app, pr, &vistas);
+            bucle(escena, vistas, pr.pausa);
             return;
         }
         let disp = gdk::Display::default().unwrap();
@@ -339,8 +646,7 @@ fn main() -> glib::ExitCode {
                 (g.x() as f64, g.y() as f64, g.width() as f64, g.height() as f64)
             })
             .collect();
-        let semilla = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(7);
-        let mundo = Mundo::new(rects.clone(), semilla);
+        let mundo = Mundo::new(rects.clone(), semilla_del_reloj());
         let escena = Rc::new(RefCell::new(Escena { mundo, texturas: vec![], decor: vec![], sprites: vec![], inicio: Instant::now(), bloqueo: modo_bloqueo.then(bloqueo::Panel::nuevo) }));
 
         let vistas: Rc<RefCell<Vec<Vista>>> = Rc::new(RefCell::new(vec![]));
@@ -402,18 +708,60 @@ fn main() -> glib::ExitCode {
             vistas.borrow_mut().push(v);
         }
 
-        // Bucle: simular y redibujar todas las pantallas
-        let mut ultimo = Instant::now();
-        glib::timeout_add_local(Duration::from_millis(16), move || {
-            let ahora = Instant::now();
-            let dt = (ahora - ultimo).as_secs_f64().min(0.05);
-            ultimo = ahora;
-            escena.borrow_mut().mundo.paso(dt);
-            for v in vistas.borrow().iter() {
-                v.queue_draw();
-            }
-            glib::ControlFlow::Continue
-        });
+        bucle(escena, vistas, false);
     });
     app.run_with_args::<&str>(&[])
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn opciones_del_modo_de_prueba() {
+        let p = Prueba::leer("ventana=1700x620; mons=3;t=12.5;semilla=42;nuclear");
+        assert_eq!(p, Prueba { ancho: 1700.0, alto: 620.0, mons: 3, t: 12.5, semilla: Some(42), nuclear: true, pausa: false });
+        let mons = p.monitores();
+        assert_eq!(mons.len(), 3);
+        assert_eq!(mons[2], (1132.0, 0.0, 566.0, 620.0));
+        // Valores absurdos o ausentes: se queda con algo razonable
+        let p = Prueba::leer("mons=0;t=-3;pausa;ventana=abc");
+        assert_eq!(p, Prueba { ancho: 1600.0, alto: 600.0, mons: 1, t: 0.0, semilla: None, nuclear: false, pausa: true });
+        assert_eq!(Prueba::leer("").mons, 3);
+        let p = Prueba::leer("ventana=nanxinf;mons=2");
+        assert_eq!((p.ancho, p.alto), (1600.0, 600.0));
+    }
+
+    #[test]
+    fn el_modo_de_prueba_no_admite_monitores_diminutos() {
+        // Combinaciones que antes hacían fallar la construcción de las bases
+        for (txt, mons) in [("ventana=320x240;mons=4", 2), ("ventana=640x480;mons=8", 4), ("ventana=800x600;mons=8", 5), ("ventana=1700x620;mons=5", 5), ("mons=8;ventana=320x240", 2)] {
+            let p = Prueba::leer(txt);
+            assert_eq!(p.mons, mons, "{txt}");
+            let rects = p.monitores();
+            assert!(rects.iter().all(|r| r.2 >= ANCHO_MIN_PRUEBA));
+            let mut m = Mundo::new(rects, 1);
+            for _ in 0..600 {
+                m.paso(1.0 / 60.0);
+            }
+        }
+    }
+
+    #[test]
+    fn el_modo_de_prueba_nunca_anula_el_bloqueo() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let var = Some("ventana=1700x620;mons=3");
+        // Si se pide bloquear, se bloquea: la variable se ignora
+        assert_eq!(modo(&args(&["/usr/bin/misiles-bloqueo"]), var), (true, None));
+        assert_eq!(modo(&args(&["misiles", "--bloquear"]), var), (true, None));
+        assert_eq!(modo(&args(&["misiles-bloqueo"]), Some("")), (true, None));
+        assert_eq!(modo(&args(&["misiles-bloqueo"]), None), (true, None));
+        // Solo el protector admite el modo de prueba
+        let (bloqueo, prueba) = modo(&args(&["misiles"]), var);
+        assert!(!bloqueo && prueba.is_some_and(|p| p.mons == 3));
+        // Variable vacía o ausente: el protector de siempre
+        assert_eq!(modo(&args(&["misiles"]), Some("  ")), (false, None));
+        assert_eq!(modo(&args(&["misiles"]), None), (false, None));
+        assert_eq!(modo(&[], None), (false, None));
+    }
 }

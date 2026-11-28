@@ -16,3 +16,7 @@ prueba = []
 
 [profile.release]
 opt-level = 3
+
+# Las pruebas simulan batallas largas: se optimizan, pero conservan las comprobaciones de depuración
+[profile.test]
+opt-level = 2

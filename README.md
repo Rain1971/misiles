@@ -1,6 +1,6 @@
 # Misiles
 
-**Protector y bloqueo de pantalla para Hyprland con una batalla de misiles entre monitores.** Dos bases enfrentadas, una en la pantalla de la izquierda y otra en la de la derecha, se lanzan misiles balísticos que cruzan físicamente de un monitor a otro, mientras sus baterías intentan interceptarlos. Como bloqueo de pantalla, la batalla sigue de fondo y en la pantalla central aparece un reloj y una tarjeta de cristal para la contraseña.
+**Protector y bloqueo de pantalla para Hyprland con una batalla de misiles entre monitores.** Dos bases enfrentadas, una en la pantalla de la izquierda y otra en la de la derecha, se lanzan misiles balísticos que cruzan físicamente de un monitor a otro —uno de cada diez, nuclear y de cabezas múltiples—, mientras una defensa en tres capas (largo alcance, corto alcance y láser) intenta pararlos. Como bloqueo de pantalla, la batalla sigue de fondo y en la pantalla central aparece un reloj y una tarjeta de cristal para la contraseña.
 
 Está escrito en Rust con GTK 4, `gtk4-layer-shell` y `gtk4-session-lock` (protocolo `ext-session-lock-v1`), con la contraseña comprobada por PAM.
 
@@ -18,6 +18,7 @@ Está escrito en Rust con GTK 4, `gtk4-layer-shell` y `gtk4-session-lock` (proto
 - [Cómo funciona](#cómo-funciona)
 - [Estructura del código](#estructura-del-código)
 - [Compilación de prueba](#compilación-de-prueba)
+- [Modo de prueba en ventana](#modo-de-prueba-en-ventana)
 - [Solución de problemas](#solución-de-problemas)
 - [Autor](#autor)
 
@@ -26,10 +27,12 @@ Está escrito en Rust con GTK 4, `gtk4-layer-shell` y `gtk4-session-lock` (proto
 ## Características
 
 - **Un único mundo repartido entre monitores**: la simulación usa las coordenadas globales de Hyprland, así que un misil que sale de la pantalla izquierda atraviesa la del centro y cae en la de la derecha, respetando el tamaño y la posición real de cada monitor.
-- **Bases destructibles**: cada base es una rejilla de celdas con silos, baterías antiaéreas, radar, centro de mando y depósitos. Los impactos abren cráteres, derriban estructuras y dejan fuego, humo y escombros.
-- **Interceptores** con un 70 % de acierto, explosiones con chispas y partículas.
+- **Bases destructibles**: cada base es una rejilla de celdas con silos, lanzador de largo alcance, baterías antiaéreas, torreta láser, radar, centro de mando y depósitos. Los impactos abren cráteres, derriban estructuras y dejan fuego, humo y escombros.
+- **Misiles nucleares de cabezas múltiples**: uno de cada diez lanzamientos. Es más grande, deja una estela densa y anaranjada y se anuncia con «LANZAMIENTO NUCLEAR»; pasado el apogeo se separa en 3 a 5 cabezas que caen sobre blancos distintos. Cada cabeza que llega al suelo levanta una bola de fuego y un hongo, y sacude todas las pantallas.
+- **Defensa en tres capas**: interceptores grandes de **largo alcance** que atacan en el tramo medio del vuelo (lo único capaz de destruir un nuclear antes de que se separe), interceptores de **corto alcance** en la fase terminal y un **láser** de defensa puntual que quema lo que se cuela, pero se calienta.
+- Explosiones con chispas, onda expansiva y partículas.
 - **Rondas**: cuando una base pierde todos sus silos, el rival suma un punto; a los pocos segundos todo se reconstruye y empieza otra ronda.
-- **Marcador** en la pantalla central con el resultado y el porcentaje de misiles interceptados; bajo cada base, sus silos, baterías y estado del radar.
+- **Marcador** en la pantalla central con el resultado, el porcentaje de amenazas interceptadas y la alerta nuclear; bajo cada base, sus silos, el estado del radar y el de las tres capas de la defensa (unidades en pie y una barra que se llena cuando la capa está lista).
 - **Decorado nocturno** precalculado: cielo con degradado, Vía Láctea, luna, montañas con bruma y pinos.
 - **Bloqueo de pantalla real** con el protocolo de bloqueo de sesión de Wayland: mientras está activo, el compositor no muestra nada más.
 
@@ -165,13 +168,27 @@ Con `loginctl lock-session`, hypridle ejecuta `lock_cmd`, de modo que el bloqueo
   | Estructura | Papel |
   |------------|-------|
   | Silo       | Lanza misiles contra la base rival; si se pierden todos, se pierde la ronda |
-  | Batería    | Dispara interceptores contra los misiles entrantes |
-  | Radar      | Detecta los misiles; sin radar la defensa empeora |
+  | Lanzador   | Defensa de **largo alcance**: interceptores grandes y rápidos contra los misiles en el tramo medio del vuelo |
+  | Batería    | Defensa de **corto alcance**: interceptores contra lo que ya cae sobre la base |
+  | Láser      | Defensa **puntual**: haz que quema las amenazas muy cercanas; se calienta y tiene que enfriarse |
+  | Radar      | Detecta los misiles; sin radar las tres capas empeoran |
   | Mando      | Centro de mando de la base |
   | Depósito   | Almacén; arde al ser alcanzado |
-- **Misiles**: siguen trayectorias balísticas en coordenadas globales y dejan estela de humo.
-- **Impactos**: destruyen las celdas de la rejilla en un radio, generan fuego persistente, chispas y trozos que caen con gravedad.
-- **Fin de ronda**: tras unos 8 segundos se limpian los misiles y el fuego y se reconstruyen las dos bases.
+
+  Una base ancha (una pantalla entera) tiene tres silos, un lanzador, dos baterías, un láser, radar, mando y depósito. Si las dos bases comparten una sola pantalla, cada una se queda con lo esencial: silos, lanzador, una batería, láser y radar. Las estructuras se reparten como mucho sobre 1920 px, pegadas a la retaguardia: en una pantalla más ancha la base conserva la misma geometría y el resto queda como terreno despejado hacia el frente, para que ninguna base parta con ventaja por el tamaño de su monitor.
+- **Misiles**: siguen trayectorias balísticas en coordenadas globales y dejan estela de humo. Con las bases muy juntas vuelan más altos y lentos (un vuelo dura al menos unos 5 segundos) para que la defensa tenga tiempo de actuar.
+- **Misil nuclear**: de cada diez lanzamientos de una base, exactamente uno (en una posición al azar de cada tanda de diez) es nuclear. Recorrido entre el 62 % y el 68 % de su vuelo, nada más empezar a bajar, suelta de 3 a 5 cabezas; cada una sigue su propia trayectoria hacia una estructura distinta, y como mucho una de cada salva apunta a un silo. Si el misil es interceptado antes de separarse, se pierden todas sus cabezas.
+- **Defensa en tres capas**: cada amenaza puede recibir un disparo de cada capa, por este orden.
+  | Capa | Quién dispara | Cuándo actúa | Acierto (sin radar) | Recarga |
+  |------|---------------|--------------|---------------------|---------|
+  | Largo alcance | Lanzador | Entre el 15 % y el 60 % del vuelo del misil, incluso sobre las pantallas centrales. Con un nuclear en vuelo se reserva para él. No alcanza a las cabezas ya separadas | 55 % (30 %) | 5 s |
+  | Corto alcance | Baterías | Entre 2,6 y 1,3 s antes del impacto y a menos de unos 1000 px de la batería. No ataca al nuclear entero, sí a sus cabezas, ni gasta un interceptor en lo que ya quema el láser | 78 % (45 %) | 1,4 s por batería |
+  | Láser | Torreta láser | A menos de 420 px, sobre amenazas que ya caen y que no estén perseguidas por un interceptor | Quema un misil con 0,30 s de haz y una cabeza con 0,22 s, tras 0,12 s de fijación (0,40 s) | 0,7 s de haz lo sobrecalientan; se enfría en 5 s y vuelve a disparar al bajar del 35 % |
+
+  Lo que cuenta en la defensa es el tiempo que una amenaza pasa a tiro, y los misiles llegan más o menos deprisa según el tamaño y la disposición de las pantallas. Por eso el alcance de las baterías y los tiempos del láser (fijar, quemar y calentarse) son los de la tabla cuando los misiles llegan a unos 620 px/s, como con tres pantallas de 1920x1080, y se ajustan en proporción a la velocidad de llegada a cada base; el alcance del láser y su enfriamiento no cambian. Así las rondas duran parecido con cualquier disposición y las bases siguen igualadas aunque sus pantallas tengan distinto tamaño. Destruir el lanzador, las baterías o el láser deja a la base sin esa capa.
+- **Impactos**: destruyen las celdas de la rejilla en un radio (30 a 46 px el convencional), generan fuego persistente, chispas y trozos que caen con gravedad.
+- **Impacto nuclear**: cráter de 54 a 66 px de radio (unas dos veces y media la superficie de uno convencional) que además revienta más hondo, destello en todas las pantallas, bola de fuego, hongo, varios incendios y un temblor mucho más fuerte.
+- **Fin de ronda**: tras unos 8 segundos se limpian los misiles, el fuego y los hongos y se reconstruyen las dos bases.
 
 Cada ejecución usa una semilla distinta, así que ninguna batalla es igual.
 
@@ -207,8 +224,8 @@ Cada ejecución usa una semilla distinta, así que ninguna batalla es igual.
 
 ```
 src/
-├── main.rs      Arranque, elección de modo, capas por monitor, bucle y dibujo de cada pantalla
-├── mundo.rs     Simulación: bases, estructuras, misiles, interceptores, explosiones y partículas
+├── main.rs      Arranque, elección de modo, capas por monitor, bucle, dibujo de cada pantalla y modo de prueba
+├── mundo.rs     Simulación: bases, estructuras, misiles, cabezas nucleares, las tres capas de la defensa, explosiones y partículas (con sus pruebas)
 ├── decorado.rs  Decorado nocturno y sprites precalculados con cairo
 ├── bloqueo.rs   Bloqueo de sesión: reloj, tarjeta de contraseña y gestión de teclas
 └── pam.rs       Comprobación de la contraseña con PAM
@@ -230,6 +247,33 @@ No instales nunca esta versión como bloqueo real.
 
 ---
 
+## Modo de prueba en ventana
+
+Para ver la batalla sin cubrir las pantallas ni capturar el teclado, la variable de entorno `MISILES_PRUEBA` abre **una ventana normal** (ni capa, ni exclusiva, ni bloqueo; no se cierra al mover el ratón) con el mundo completo. Sin la variable (o con ella vacía), el programa se comporta como siempre. La variable solo afecta al protector: **en modo bloqueo se ignora**, así que `misiles-bloqueo` y `misiles --bloquear` bloquean siempre la sesión. Las opciones van separadas por `;`:
+
+| Opción               | Efecto |
+|----------------------|--------|
+| `ventana=ANCHOxALTO` | Tamaño de la ventana |
+| `mons=N`             | Simula N monitores lado a lado dentro de la ventana, cada uno de ANCHO/N (como mínimo de 160 px; si no caben, se simulan menos) |
+| `t=SEGUNDOS`         | Avanza la simulación ese tiempo antes de mostrarla |
+| `semilla=N`          | Fija la semilla |
+| `nuclear`            | El siguiente lanzamiento de cada base es nuclear |
+| `pausa`              | Deja la simulación congelada tras avanzar `t` (útil para capturas) |
+
+```bash
+MISILES_PRUEBA='ventana=1700x620;mons=3;semilla=1;nuclear;t=7.3' ./target/release/misiles
+```
+
+La ventana usa el identificador de aplicación `es.rsalas.misiles.prueba`, así que se le pueden aplicar reglas de ventana propias.
+
+La simulación tiene además pruebas automáticas (proporción de nucleares, separación de cabezas, alcance de cada capa, calentamiento del láser, igualdad entre bases con pantallas distintas, duración de las rondas y batallas largas con 1, 2, 3 y 5 monitores):
+
+```bash
+cargo test
+```
+
+---
+
 ## Solución de problemas
 
 **La contraseña siempre es incorrecta.** Comprueba que existe `/etc/pam.d/hyprlock` (se instala con hyprlock). Si no, crea uno con `auth include login`.
@@ -238,7 +282,7 @@ No instales nunca esta versión como bloqueo real.
 
 **El bloqueo se cierra y la sesión queda bloqueada en rojo.** Activa `misc:allow_session_lock_restore = true` en Hyprland y usa el script `bloquear.sh`, que lanza `hyprlock` si Misiles falla. Desde otra consola (`Ctrl+Alt+F3`) también puedes ejecutar `hyprlock` para recuperar la sesión.
 
-**Con un solo monitor.** La batalla está pensada para varios monitores colocados en horizontal, con una base en cada extremo y el marcador en el del centro.
+**Con un solo monitor.** La batalla está pensada para varios monitores colocados en horizontal, con una base en cada extremo y el marcador en el del centro. Con uno solo, las dos bases comparten la pantalla en versión reducida y los misiles vuelan más altos para dar tiempo a la defensa.
 
 ---
 

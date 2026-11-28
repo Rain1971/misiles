@@ -1,5 +1,6 @@
 //! Imágenes precalculadas con cairo (se hacen una vez): el decorado de cada pantalla
-//! (cielo, Vía Láctea, luna, montañas con bruma y pinos) y los sprites de los misiles.
+//! (cielo, Vía Láctea, luna, montañas con bruma y pinos) y los sprites de los misiles,
+//! las cabezas nucleares y los interceptores.
 //! Así cada fotograma solo pega texturas en vez de rasterizar formas complejas.
 use crate::mundo::{Mundo, Rng};
 use gtk::cairo;
@@ -297,4 +298,179 @@ pub fn interceptor(color: (f64, f64, f64), escala: i32) -> gdk::Texture {
     cr.fill().unwrap();
     drop(cr);
     textura(surf)
+}
+
+/// Misil nuclear de cabezas múltiples (apunta a la derecha): 60×18 px lógicos. Más grueso que
+/// el convencional, oscuro, con franjas de aviso y una cofia ancha que guarda las cabezas.
+pub fn misil_nuclear(color: (f64, f64, f64), escala: i32) -> gdk::Texture {
+    let k = escala as f64 * 2.0;
+    let (w, h) = (60.0, 18.0);
+    let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, (w * k) as i32, (h * k) as i32).unwrap();
+    let cr = cairo::Context::new(&surf).unwrap();
+    cr.scale(k, k);
+    let cy = h / 2.0;
+    // Aletas
+    cr.set_source_rgb(0.24, 0.25, 0.31);
+    for s in [-1.0, 1.0] {
+        cr.move_to(4.0, cy + s * 3.4);
+        cr.line_to(0.6, cy + s * 8.6);
+        cr.line_to(11.0, cy + s * 3.4);
+        cr.close_path();
+        cr.fill().unwrap();
+    }
+    // Cuerpo: primera etapa oscura
+    let cuerpo = |a: f64, b: f64| {
+        let g = cairo::LinearGradient::new(0.0, cy - 3.8, 0.0, cy + 3.8);
+        g.add_color_stop_rgb(0.0, a, a, a + 0.05);
+        g.add_color_stop_rgb(0.35, a * 0.82, a * 0.82, a * 0.86);
+        g.add_color_stop_rgb(1.0, b, b, b + 0.04);
+        g
+    };
+    cr.set_source(&cuerpo(0.62, 0.16)).unwrap();
+    cr.rectangle(3.0, cy - 3.8, 24.0, 7.6);
+    cr.fill().unwrap();
+    // Segunda etapa clara
+    cr.set_source(&cuerpo(0.96, 0.36)).unwrap();
+    cr.rectangle(27.0, cy - 3.8, 15.0, 7.6);
+    cr.fill().unwrap();
+    // Franjas de aviso amarillas y negras entre etapas
+    for (i, x) in [21.0, 23.0, 25.0, 27.0].into_iter().enumerate() {
+        if i % 2 == 0 {
+            cr.set_source_rgb(1.0, 0.80, 0.12);
+        } else {
+            cr.set_source_rgb(0.08, 0.08, 0.10);
+        }
+        cr.rectangle(x, cy - 3.8, 2.0, 7.6);
+        cr.fill().unwrap();
+    }
+    cr.set_source_rgba(0.10, 0.10, 0.14, 0.75);
+    for x in [11.0, 36.0] {
+        cr.rectangle(x, cy - 3.8, 0.8, 7.6);
+        cr.fill().unwrap();
+    }
+    // Cofia abultada con el color de la base
+    cr.move_to(42.0, cy - 3.8);
+    cr.curve_to(44.0, cy - 5.2, 50.0, cy - 5.0, 54.0, cy - 2.6);
+    cr.curve_to(57.0, cy - 1.2, 58.8, cy - 0.4, 59.5, cy);
+    cr.curve_to(58.8, cy + 0.4, 57.0, cy + 1.2, 54.0, cy + 2.6);
+    cr.curve_to(50.0, cy + 5.0, 44.0, cy + 5.2, 42.0, cy + 3.8);
+    cr.close_path();
+    let g = cairo::LinearGradient::new(0.0, cy - 5.0, 0.0, cy + 5.0);
+    g.add_color_stop_rgb(0.0, (color.0 * 1.25).min(1.0), (color.1 * 1.25).min(1.0), (color.2 * 1.25).min(1.0));
+    g.add_color_stop_rgb(1.0, color.0 * 0.40, color.1 * 0.40, color.2 * 0.40);
+    cr.set_source(&g).unwrap();
+    cr.fill().unwrap();
+    // Tobera
+    cr.set_source_rgb(0.16, 0.16, 0.20);
+    cr.rectangle(1.0, cy - 2.8, 2.2, 5.6);
+    cr.fill().unwrap();
+    drop(cr);
+    textura(surf)
+}
+
+/// Cabeza nuclear ya separada: un cono romo de 18×8 px lógicos con el escudo térmico delante
+pub fn cabeza(color: (f64, f64, f64), escala: i32) -> gdk::Texture {
+    let k = escala as f64 * 2.0;
+    let (w, h) = (18.0, 8.0);
+    let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, (w * k) as i32, (h * k) as i32).unwrap();
+    let cr = cairo::Context::new(&surf).unwrap();
+    cr.scale(k, k);
+    let cy = h / 2.0;
+    cr.move_to(1.0, cy - 3.4);
+    cr.line_to(13.0, cy - 1.3);
+    cr.curve_to(15.5, cy - 0.9, 17.0, cy - 0.4, 17.5, cy);
+    cr.curve_to(17.0, cy + 0.4, 15.5, cy + 0.9, 13.0, cy + 1.3);
+    cr.line_to(1.0, cy + 3.4);
+    cr.close_path();
+    let g = cairo::LinearGradient::new(0.0, cy - 3.4, 0.0, cy + 3.4);
+    g.add_color_stop_rgb(0.0, 0.92, 0.93, 0.98);
+    g.add_color_stop_rgb(0.4, 0.62, 0.64, 0.72);
+    g.add_color_stop_rgb(1.0, 0.20, 0.21, 0.28);
+    cr.set_source(&g).unwrap();
+    cr.fill().unwrap();
+    // Banda con el color de la base y punta al rojo
+    cr.set_source_rgb(color.0, color.1, color.2);
+    cr.move_to(4.0, cy - 2.9);
+    cr.line_to(6.0, cy - 2.55);
+    cr.line_to(6.0, cy + 2.55);
+    cr.line_to(4.0, cy + 2.9);
+    cr.close_path();
+    cr.fill().unwrap();
+    let g = cairo::LinearGradient::new(12.0, 0.0, 17.5, 0.0);
+    g.add_color_stop_rgba(0.0, 1.0, 0.55, 0.2, 0.0);
+    g.add_color_stop_rgba(1.0, 1.0, 0.9, 0.6, 1.0);
+    cr.set_source(&g).unwrap();
+    cr.rectangle(12.0, cy - 1.5, 5.5, 3.0);
+    cr.fill().unwrap();
+    drop(cr);
+    textura(surf)
+}
+
+/// Interceptor de largo alcance: 40×10 px lógicos, de dos etapas, bastante mayor que el de las baterías
+pub fn interceptor_largo(color: (f64, f64, f64), escala: i32) -> gdk::Texture {
+    let k = escala as f64 * 2.0;
+    let (w, h) = (40.0, 10.0);
+    let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, (w * k) as i32, (h * k) as i32).unwrap();
+    let cr = cairo::Context::new(&surf).unwrap();
+    cr.scale(k, k);
+    let cy = h / 2.0;
+    // Aletas de cola y aletas de control a media altura
+    cr.set_source_rgb(0.33, 0.35, 0.43);
+    for s in [-1.0, 1.0] {
+        cr.move_to(2.0, cy + s * 2.2);
+        cr.line_to(0.4, cy + s * 4.8);
+        cr.line_to(8.0, cy + s * 2.2);
+        cr.close_path();
+        cr.fill().unwrap();
+        cr.move_to(19.0, cy + s * 1.5);
+        cr.line_to(18.0, cy + s * 3.4);
+        cr.line_to(23.0, cy + s * 1.5);
+        cr.close_path();
+        cr.fill().unwrap();
+    }
+    // Acelerador grueso
+    let g = cairo::LinearGradient::new(0.0, cy - 2.3, 0.0, cy + 2.3);
+    g.add_color_stop_rgb(0.0, 0.98, 0.98, 1.0);
+    g.add_color_stop_rgb(1.0, 0.46, 0.48, 0.58);
+    cr.set_source(&g).unwrap();
+    cr.rectangle(1.2, cy - 2.3, 16.8, 4.6);
+    cr.fill().unwrap();
+    // Anillo entre etapas con el color de la base
+    cr.set_source_rgb(color.0, color.1, color.2);
+    cr.rectangle(16.0, cy - 2.3, 2.0, 4.6);
+    cr.fill().unwrap();
+    // Segunda etapa fina
+    let g = cairo::LinearGradient::new(0.0, cy - 1.6, 0.0, cy + 1.6);
+    g.add_color_stop_rgb(0.0, 1.0, 1.0, 1.0);
+    g.add_color_stop_rgb(1.0, 0.55, 0.57, 0.66);
+    cr.set_source(&g).unwrap();
+    cr.rectangle(18.0, cy - 1.6, 15.0, 3.2);
+    cr.fill().unwrap();
+    cr.move_to(33.0, cy - 1.6);
+    cr.curve_to(36.5, cy - 1.6, 38.8, cy - 0.5, 39.6, cy);
+    cr.curve_to(38.8, cy + 0.5, 36.5, cy + 1.6, 33.0, cy + 1.6);
+    cr.close_path();
+    cr.set_source_rgb(color.0, color.1, color.2);
+    cr.fill().unwrap();
+    drop(cr);
+    textura(surf)
+}
+
+/// Sprites de una base, con su color
+pub struct Sprites {
+    pub misil: gdk::Texture,
+    pub nuclear: gdk::Texture,
+    pub cabeza: gdk::Texture,
+    pub corto: gdk::Texture,
+    pub largo: gdk::Texture,
+}
+
+pub fn sprites(color: (f64, f64, f64), escala: i32) -> Sprites {
+    Sprites {
+        misil: misil(color, escala),
+        nuclear: misil_nuclear(color, escala),
+        cabeza: cabeza(color, escala),
+        corto: interceptor(color, escala),
+        largo: interceptor_largo(color, escala),
+    }
 }
