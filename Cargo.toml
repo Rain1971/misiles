@@ -1,0 +1,17 @@
+[package]
+name = "misiles"
+version = "0.1.0"
+edition = "2024"
+authors = ["Rafael Salas"]
+description = "Protector de pantalla: batalla de misiles entre la pantalla de la izquierda y la de la derecha"
+
+[dependencies]
+gtk = { version = "0.11.5", package = "gtk4", features = ["v4_16"] }
+gtk4-layer-shell = "0.9.0"
+gtk4-session-lock = "0.5"
+
+[features]
+prueba = []
+
+[profile.release]
+opt-level = 3
