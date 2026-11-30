@@ -13,6 +13,8 @@ use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 use mundo::{Capa, Clase, ClaseMisil, Hongo, Mundo, Tipo, C, FILAS};
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 fn rgba(c: (f64, f64, f64), a: f64) -> gdk::RGBA {
@@ -52,6 +54,8 @@ mod imp {
     pub struct Vista {
         pub escena: OnceCell<Rc<RefCell<Escena>>>,
         pub mon: Cell<usize>,
+        /// Pantalla real en la que está (no la hay en el modo de prueba)
+        pub monitor: RefCell<Option<gdk::Monitor>>,
     }
 
     #[glib::object_subclass]
@@ -64,7 +68,15 @@ mod imp {
     impl WidgetImpl for Vista {
         fn snapshot(&self, s: &gtk::Snapshot) {
             if let Some(e) = self.escena.get() {
-                dibujar(&self.obj(), &mut e.borrow_mut(), self.mon.get(), s);
+                let mut e = e.borrow_mut();
+                // Entre un cambio de pantallas y el reajuste del mundo puede no haber trozo
+                // para esta vista: se queda en negro un instante en vez de romperse.
+                if self.mon.get() < e.mundo.mons.len() {
+                    dibujar(&self.obj(), &mut e, self.mon.get(), s);
+                } else {
+                    let (w, h) = (self.obj().width() as f64, self.obj().height() as f64);
+                    s.append_color(&gdk::RGBA::BLACK, &rect(0.0, 0.0, w, h));
+                }
             }
         }
     }
@@ -590,11 +602,15 @@ fn montar_prueba(app: &gtk::Application, pr: &Prueba, vistas: &Rc<RefCell<Vec<Vi
     escena
 }
 
-/// Bucle: simular y redibujar todas las pantallas
-fn bucle(escena: Rc<RefCell<Escena>>, vistas: Rc<RefCell<Vec<Vista>>>, pausa: bool) {
+/// Bucle: simular y redibujar todas las pantallas. `latido` recibe la hora de cada vuelta
+/// (para el vigilante del bloqueo).
+fn bucle(escena: Rc<RefCell<Escena>>, vistas: Rc<RefCell<Vec<Vista>>>, pausa: bool, latido: Option<(Instant, Arc<AtomicU64>)>) {
     let mut ultimo = Instant::now();
     glib::timeout_add_local(Duration::from_millis(16), move || {
         let ahora = Instant::now();
+        if let Some((t0, l)) = &latido {
+            l.store((ahora - *t0).as_millis() as u64, Ordering::Relaxed);
+        }
         let dt = (ahora - ultimo).as_secs_f64().min(0.05);
         ultimo = ahora;
         if !pausa {
@@ -605,6 +621,199 @@ fn bucle(escena: Rc<RefCell<Escena>>, vistas: Rc<RefCell<Vec<Vista>>>, pausa: bo
         }
         glib::ControlFlow::Continue
     });
+}
+
+/// Pantallas válidas de izquierda a derecha (el mismo orden que usa el mundo)
+fn pantallas(disp: &gdk::Display) -> Vec<gdk::Monitor> {
+    let mut v: Vec<gdk::Monitor> = disp.monitors().iter::<gdk::Monitor>().filter_map(|m| m.ok()).filter(|m| m.is_valid()).collect();
+    v.sort_by_key(|m| m.geometry().x());
+    v
+}
+
+fn rectangulos(mons: &[gdk::Monitor]) -> Vec<(f64, f64, f64, f64)> {
+    mons.iter()
+        .map(|m| {
+            let g = m.geometry();
+            (g.x() as f64, g.y() as f64, g.width() as f64, g.height() as f64)
+        })
+        .collect()
+}
+
+/// Capa del protector en una pantalla: se cierra con cualquier tecla, clic o movimiento
+fn capa(app: &gtk::Application, escena: &Rc<RefCell<Escena>>, vistas: &Rc<RefCell<Vec<Vista>>>, mon: &gdk::Monitor) {
+    let win = gtk::ApplicationWindow::new(app);
+    win.init_layer_shell();
+    win.set_layer(Layer::Overlay);
+    win.set_namespace(Some("misiles"));
+    win.set_monitor(Some(mon));
+    for e in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
+        win.set_anchor(e, true);
+    }
+    win.set_exclusive_zone(-1);
+    win.set_keyboard_mode(KeyboardMode::None);
+    win.set_cursor_from_name(Some("none"));
+    let v: Vista = glib::Object::new();
+    v.set_hexpand(true);
+    v.set_vexpand(true);
+    v.imp().monitor.replace(Some(mon.clone()));
+    v.imp().mon.set(usize::MAX);
+    let _ = v.imp().escena.set(escena.clone());
+    win.set_child(Some(&v));
+
+    let salir = {
+        let app = app.clone();
+        let esc = escena.clone();
+        move || {
+            if esc.borrow().inicio.elapsed() > Duration::from_millis(900) {
+                app.quit();
+            }
+        }
+    };
+    let k = gtk::EventControllerKey::new();
+    let f = salir.clone();
+    k.connect_key_pressed(move |_, _, _, _| {
+        f();
+        glib::Propagation::Stop
+    });
+    win.add_controller(k);
+    let c = gtk::GestureClick::new();
+    let f = salir.clone();
+    c.connect_pressed(move |_, _, _, _| f());
+    win.add_controller(c);
+    let mv = gtk::EventControllerMotion::new();
+    let primera: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
+    let f = salir.clone();
+    mv.connect_motion(move |_, x, y| match primera.get() {
+        None => primera.set(Some((x, y))),
+        Some((x0, y0)) if (x - x0).hypot(y - y0) > 12.0 => f(),
+        _ => {}
+    });
+    win.add_controller(mv);
+    win.present();
+    vistas.borrow_mut().push(v);
+}
+
+/// Rehace el mundo cuando cambian las pantallas: con una pantalla menos, la batalla se
+/// recoloca en las que quedan; al volver, se extiende otra vez. En el protector además se
+/// abren y cierran las capas; en el bloqueo las ventanas las pide el propio bloqueo.
+#[derive(Clone)]
+pub struct Reajuste {
+    app: gtk::Application,
+    escena: Rc<RefCell<Escena>>,
+    vistas: Rc<RefCell<Vec<Vista>>>,
+    bloqueo: bool,
+    pendiente: Rc<Cell<Option<glib::SourceId>>>,
+}
+
+impl Reajuste {
+    fn new(app: &gtk::Application, escena: &Rc<RefCell<Escena>>, vistas: &Rc<RefCell<Vec<Vista>>>, bloqueo: bool) -> Reajuste {
+        Reajuste { app: app.clone(), escena: escena.clone(), vistas: vistas.clone(), bloqueo, pendiente: Rc::new(Cell::new(None)) }
+    }
+
+    fn vigilar(&self, disp: &gdk::Display) {
+        let lista = disp.monitors();
+        for m in lista.iter::<gdk::Monitor>().filter_map(|m| m.ok()) {
+            self.vigilar_pantalla(&m);
+        }
+        let r = self.clone();
+        lista.connect_items_changed(move |l, pos, _, añadidas| {
+            for i in pos..pos + añadidas {
+                if let Some(m) = l.item(i).and_downcast::<gdk::Monitor>() {
+                    r.vigilar_pantalla(&m);
+                }
+            }
+            r.pedir();
+        });
+    }
+
+    fn vigilar_pantalla(&self, m: &gdk::Monitor) {
+        let r = self.clone();
+        m.connect_geometry_notify(move |_| r.pedir());
+        let r = self.clone();
+        m.connect_invalidate(move |_| r.pedir());
+    }
+
+    /// Los cambios llegan en ráfagas (quitar, añadir, cambiar medidas): se espera a que
+    /// paren para rehacer el mundo una sola vez.
+    pub fn pedir(&self) {
+        if let Some(id) = self.pendiente.take() {
+            id.remove();
+        }
+        let r = self.clone();
+        let id = glib::timeout_add_local_once(Duration::from_millis(500), move || {
+            r.pendiente.set(None);
+            r.aplicar();
+        });
+        self.pendiente.set(Some(id));
+    }
+
+    fn aplicar(&self) {
+        let Some(disp) = gdk::Display::default() else { return };
+        let mons = pantallas(&disp);
+        // Vistas de pantallas que ya no están: fuera (en el protector, también su capa)
+        let quitadas: Vec<Vista> = {
+            let mut vs = self.vistas.borrow_mut();
+            let (fuera, dentro): (Vec<Vista>, Vec<Vista>) =
+                vs.drain(..).partition(|v| !v.imp().monitor.borrow().as_ref().is_some_and(|m| mons.contains(m)));
+            *vs = dentro;
+            fuera
+        };
+        if !self.bloqueo {
+            for v in quitadas {
+                if let Some(w) = v.root().and_downcast::<gtk::Window>() {
+                    w.destroy();
+                }
+            }
+            // Capas para las pantallas nuevas
+            let nuevas: Vec<gdk::Monitor> = mons
+                .iter()
+                .filter(|m| !self.vistas.borrow().iter().any(|v| v.imp().monitor.borrow().as_ref() == Some(m)))
+                .cloned()
+                .collect();
+            for m in &nuevas {
+                capa(&self.app, &self.escena, &self.vistas, m);
+            }
+        }
+        if mons.is_empty() {
+            return;
+        }
+        let rects = rectangulos(&mons);
+        {
+            let mut e = self.escena.borrow_mut();
+            let mut ordenados = rects.clone();
+            ordenados.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            if e.mundo.mons != ordenados {
+                e.mundo = Mundo::new(rects, semilla_del_reloj());
+                e.texturas.clear();
+                e.decor.clear();
+                e.sprites.clear();
+            }
+        }
+        for v in self.vistas.borrow().iter() {
+            let i = v.imp().monitor.borrow().as_ref().and_then(|m| mons.iter().position(|x| x == m));
+            v.imp().mon.set(i.unwrap_or(usize::MAX));
+            v.queue_draw();
+        }
+        if !self.bloqueo {
+            self.teclado();
+        }
+    }
+
+    /// El teclado lo recibe solo la capa de la pantalla de más a la izquierda
+    fn teclado(&self) {
+        let disp = gdk::Display::default();
+        let primera = disp.as_ref().and_then(|d| pantallas(d).into_iter().next());
+        for v in self.vistas.borrow().iter() {
+            let es = v.imp().monitor.borrow().as_ref() == primera.as_ref();
+            if let Some(w) = v.root().and_downcast::<gtk::Window>() {
+                w.set_keyboard_mode(if es { KeyboardMode::Exclusive } else { KeyboardMode::None });
+            }
+            if v.imp().mon.get() == usize::MAX {
+                let i = v.imp().monitor.borrow().as_ref().and_then(|m| disp.as_ref().map(pantallas).and_then(|l| l.iter().position(|x| x == m)));
+                v.imp().mon.set(i.unwrap_or(usize::MAX));
+            }
+        }
+    }
 }
 
 /// Modo de funcionamiento según cómo se ha llamado al programa y la variable MISILES_PRUEBA:
@@ -634,81 +843,30 @@ fn main() -> glib::ExitCode {
         if let Some(pr) = &prueba {
             let vistas: Rc<RefCell<Vec<Vista>>> = Rc::new(RefCell::new(vec![]));
             let escena = montar_prueba(app, pr, &vistas);
-            bucle(escena, vistas, pr.pausa);
+            bucle(escena, vistas, pr.pausa, None);
             return;
         }
         let disp = gdk::Display::default().unwrap();
-        let mons: Vec<gdk::Monitor> = disp.monitors().iter::<gdk::Monitor>().filter_map(|m| m.ok()).collect();
-        let rects: Vec<(f64, f64, f64, f64)> = mons
-            .iter()
-            .map(|m| {
-                let g = m.geometry();
-                (g.x() as f64, g.y() as f64, g.width() as f64, g.height() as f64)
-            })
-            .collect();
-        let mundo = Mundo::new(rects.clone(), semilla_del_reloj());
+        let mons = pantallas(&disp);
+        let mundo = Mundo::new(rectangulos(&mons), semilla_del_reloj());
         let escena = Rc::new(RefCell::new(Escena { mundo, texturas: vec![], decor: vec![], sprites: vec![], inicio: Instant::now(), bloqueo: modo_bloqueo.then(bloqueo::Panel::nuevo) }));
-
         let vistas: Rc<RefCell<Vec<Vista>>> = Rc::new(RefCell::new(vec![]));
-        let mut orden: Vec<usize> = (0..mons.len()).collect();
-        orden.sort_by(|&a, &b| rects[a].0.partial_cmp(&rects[b].0).unwrap());
-        if modo_bloqueo {
-            bloqueo::montar(app, &escena, &mons, &orden, &vistas);
-        }
-        for (i_ord, &i) in orden.iter().enumerate().filter(|_| !modo_bloqueo) {
-            let win = gtk::ApplicationWindow::new(app);
-            win.init_layer_shell();
-            win.set_layer(Layer::Overlay);
-            win.set_namespace(Some("misiles"));
-            win.set_monitor(Some(&mons[i]));
-            for e in [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] {
-                win.set_anchor(e, true);
+
+        // Al conectar, quitar o cambiar una pantalla se rehace el mundo a la nueva medida
+        let reajuste = Reajuste::new(app, &escena, &vistas, modo_bloqueo);
+        reajuste.vigilar(&disp);
+
+        let latido = if modo_bloqueo {
+            bloqueo::montar(app, &escena, &vistas, &reajuste);
+            Some(bloqueo::vigilante())
+        } else {
+            for m in &mons {
+                capa(app, &escena, &vistas, m);
             }
-            win.set_exclusive_zone(-1);
-            win.set_keyboard_mode(if i_ord == 0 { KeyboardMode::Exclusive } else { KeyboardMode::None });
-            win.set_cursor_from_name(Some("none"));
-            let v: Vista = glib::Object::new();
-            v.set_hexpand(true);
-            v.set_vexpand(true);
-            v.imp().mon.set(i_ord);
-            let _ = v.imp().escena.set(escena.clone());
-            win.set_child(Some(&v));
-
-            // Salir con cualquier tecla, clic o movimiento del ratón
-            let salir = {
-                let app = app.clone();
-                let esc = escena.clone();
-                move || {
-                    if esc.borrow().inicio.elapsed() > Duration::from_millis(900) {
-                        app.quit();
-                    }
-                }
-            };
-            let k = gtk::EventControllerKey::new();
-            let f = salir.clone();
-            k.connect_key_pressed(move |_, _, _, _| {
-                f();
-                glib::Propagation::Stop
-            });
-            win.add_controller(k);
-            let c = gtk::GestureClick::new();
-            let f = salir.clone();
-            c.connect_pressed(move |_, _, _, _| f());
-            win.add_controller(c);
-            let mv = gtk::EventControllerMotion::new();
-            let primera: Rc<Cell<Option<(f64, f64)>>> = Rc::new(Cell::new(None));
-            let f = salir.clone();
-            mv.connect_motion(move |_, x, y| match primera.get() {
-                None => primera.set(Some((x, y))),
-                Some((x0, y0)) if (x - x0).hypot(y - y0) > 12.0 => f(),
-                _ => {}
-            });
-            win.add_controller(mv);
-            win.present();
-            vistas.borrow_mut().push(v);
-        }
-
-        bucle(escena, vistas, false);
+            reajuste.teclado();
+            None
+        };
+        bucle(escena, vistas, false, latido);
     });
     app.run_with_args::<&str>(&[])
 }

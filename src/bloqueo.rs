@@ -197,8 +197,32 @@ pub fn dibujar(w: &Vista, s: &gtk::Snapshot, p: &Panel, fondo: Option<&gdk::Text
     s.pop();
 }
 
-/// Monta el bloqueo de sesión: una ventana por pantalla con la batalla y el panel
-pub fn montar(app: &gtk::Application, escena: &Rc<RefCell<Escena>>, mons: &[gdk::Monitor], orden: &[usize], vistas: &Rc<RefCell<Vec<Vista>>>) {
+/// Vigilante del bloqueo: si el bucle principal deja de latir (programa colgado), el
+/// proceso se aborta. La sesión sigue bloqueada (así funciona ext-session-lock) y
+/// `bloquear.sh` lanza hyprlock, que retoma el bloqueo; nunca se queda uno sin poder entrar.
+pub fn vigilante() -> (Instant, Arc<AtomicU64>) {
+    const LIMITE_MS: u64 = 20_000;
+    let t0 = Instant::now();
+    let latido = Arc::new(AtomicU64::new(0));
+    let l = latido.clone();
+    std::thread::spawn(move || {
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            // Instant no avanza con el equipo suspendido: suspender no cuenta como cuelgue
+            let ahora = t0.elapsed().as_millis() as u64;
+            if ahora.saturating_sub(l.load(Ordering::Relaxed)) > LIMITE_MS {
+                eprintln!("misiles-bloqueo: sin respuesta {} s; se cede el bloqueo a hyprlock", LIMITE_MS / 1000);
+                std::process::abort();
+            }
+        }
+    });
+    (t0, latido)
+}
+
+/// Monta el bloqueo de sesión: una ventana por pantalla con la batalla y el panel. Las
+/// pantallas que se conecten mientras está bloqueado reciben también su ventana (si
+/// alguna se quedara sin ella, el compositor no dejaría escribir la contraseña).
+pub fn montar(app: &gtk::Application, escena: &Rc<RefCell<Escena>>, vistas: &Rc<RefCell<Vec<Vista>>>, reajuste: &Reajuste) {
     if !gtk4_session_lock::is_supported() {
         eprintln!("misiles-bloqueo: el compositor no admite ext-session-lock");
         std::process::exit(2);
@@ -215,12 +239,10 @@ pub fn montar(app: &gtk::Application, escena: &Rc<RefCell<Escena>>, mons: &[gdk:
         let app = app.clone();
         let escena = escena.clone();
         let vistas = vistas.clone();
-        let mons = mons.to_vec();
-        let orden = orden.to_vec();
+        let reajuste = reajuste.clone();
         let lock2 = lock.clone();
         move |l: &gtk4_session_lock::Instance, mon: &gdk::Monitor| {
-            let Some(i) = mons.iter().position(|m| m == mon) else { return };
-            let Some(i_ord) = orden.iter().position(|&o| o == i) else { return };
+            let i_ord = gdk::Display::default().and_then(|d| pantallas(&d).iter().position(|m| m == mon)).unwrap_or(usize::MAX);
             let win = gtk::ApplicationWindow::new(&app);
             l.assign_window_to_monitor(&win, mon);
             win.set_cursor_from_name(Some("none"));
@@ -228,6 +250,7 @@ pub fn montar(app: &gtk::Application, escena: &Rc<RefCell<Escena>>, mons: &[gdk:
             v.set_hexpand(true);
             v.set_vexpand(true);
             v.imp().mon.set(i_ord);
+            v.imp().monitor.replace(Some(mon.clone()));
             let _ = v.imp().escena.set(escena.clone());
             win.set_child(Some(&v));
 
@@ -281,6 +304,8 @@ pub fn montar(app: &gtk::Application, escena: &Rc<RefCell<Escena>>, mons: &[gdk:
             });
             win.add_controller(c);
             vistas.borrow_mut().push(v);
+            // Una pantalla nueva puede cambiar la medida del mundo
+            reajuste.pedir();
         }
     };
     lock.connect_monitor(unir);

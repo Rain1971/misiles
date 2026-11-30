@@ -282,6 +282,23 @@ cargo test
 
 **El bloqueo se cierra y la sesión queda bloqueada en rojo.** Activa `misc:allow_session_lock_restore = true` en Hyprland y usa el script `bloquear.sh`, que lanza `hyprlock` si Misiles falla. Desde otra consola (`Ctrl+Alt+F3`) también puedes ejecutar `hyprlock` para recuperar la sesión.
 
+**Conectar o desconectar una pantalla.** El protector y el bloqueo se reajustan solos: con una pantalla menos, la batalla, el marcador y la tarjeta de la contraseña se recolocan en las que quedan; al conectar otra (también con la sesión bloqueada), recibe su parte de la batalla y su bloqueo. Nunca queda una pantalla sin bloqueo ni la contraseña en una pantalla que ya no está.
+
+**El bloqueo no responde.** Si Misiles se queda colgado más de 20 segundos, él mismo se cierra y `bloquear.sh` lanza `hyprlock`, que retoma el bloqueo sin que la sesión se abra en ningún momento. Para forzarlo a mano, `Ctrl+Alt+Retroceso` (un atajo `bindl`, que funciona con la sesión bloqueada) ejecuta `rescate-bloqueo.sh`:
+
+```ini
+bindl = CTRL ALT, BackSpace, exec, ~/.config/hypr/scripts/rescate-bloqueo.sh
+```
+
+```sh
+#!/bin/sh
+if pidof misiles-bloqueo >/dev/null; then
+    pkill -KILL -x misiles-bloqueo
+    sleep 1   # bloquear.sh lanza hyprlock al verlo caer
+fi
+pidof hyprlock >/dev/null || exec hyprlock
+```
+
 **Con un solo monitor.** La batalla está pensada para varios monitores colocados en horizontal, con una base en cada extremo y el marcador en el del centro. Con uno solo, las dos bases comparten la pantalla en versión reducida y los misiles vuelan más altos para dar tiempo a la defensa.
 
 ---
